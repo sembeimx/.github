@@ -1,0 +1,153 @@
+name: Build image
+
+# Reusable workflow: build the image once, test it, and only then publish it as
+# <image_repository>:sha-<commit>. A release builds nothing: promote.yml puts this image on a
+# site.
+#
+# One push, one image: a merge that lands several commits at once builds only the last one, and
+# the earlier ones cannot be released. Call it without a paths filter, so the head of the branch
+# gets its image whatever it changed. If the registry already has the image of a commit, it is
+# kept (release/publish.sh).
+#
+# The test is the caller's: <test_command> is run with the local image name as its only
+# argument. With mysql_image, a database is started first and the test receives SMOKE_DB_HOST,
+# SMOKE_DB_PORT, SMOKE_DB_NAME, SMOKE_DB_USER and SMOKE_DB_PASSWORD.
+#
+# Usage, from a project repository:
+#
+#   on:
+#     push:
+#       branches: [main]
+#   jobs:
+#     image:
+#       permissions:
+#         contents: read
+#         id-token: write
+#       uses: sembeimx/.github/.github/workflows/build-image.yml@main
+#       with:
+#         image_repository: <region>-docker.pkg.dev/<gcp-project>/<repository>/<project>
+#         environment: staging
+#         service_account: <service account email>
+#         workload_identity_provider: <provider resource path>
+#         mysql_image: mysql:8.0
+
+on:
+  workflow_call:
+    inputs:
+      image_repository:
+        description: Registry path of the image, without a tag
+        required: true
+        type: string
+      environment:
+        description: GitHub environment of the job, which the identity binding is scoped by
+        required: true
+        type: string
+      service_account:
+        description: Service account to impersonate
+        required: true
+        type: string
+      workload_identity_provider:
+        description: Full resource path of the workload identity provider
+        required: true
+        type: string
+      branch:
+        description: The only branch whose commits get an image
+        type: string
+        default: main
+      context:
+        description: Docker build context
+        type: string
+        default: .
+      test_command:
+        description: Script of the caller that tests the image, given the image name
+        type: string
+        default: tests/smoke/run.sh
+      mysql_image:
+        description: MySQL image for the test, for example mysql:8.0. Empty for no database
+        type: string
+        default: ''
+      mysql_database:
+        description: Throwaway database of the test
+        type: string
+        default: smoke
+      mysql_user:
+        description: Throwaway user of that database (not root)
+        type: string
+        default: smoke
+      mysql_password:
+        description: Throwaway password of that user and of root. Not a secret
+        type: string
+        default: smoke-test-only
+      timeout_minutes:
+        description: Time limit of the job
+        type: number
+        default: 20
+
+jobs:
+  image:
+    # A run from another branch would publish an image nobody reviewed.
+    if: github.ref == format('refs/heads/{0}', inputs.branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      LOCAL_IMAGE: site:ci
+    services:
+      mysql:
+        # It holds only what the test writes.
+        image: ${{ inputs.mysql_image }}
+        env:
+          MYSQL_DATABASE: ${{ inputs.mysql_database }}
+          MYSQL_USER: ${{ inputs.mysql_user }}
+          MYSQL_PASSWORD: ${{ inputs.mysql_password }}
+          MYSQL_ROOT_PASSWORD: ${{ inputs.mysql_password }}
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build the image
+        env:
+          BUILD_CONTEXT: ${{ inputs.context }}
+        run: docker build --pull -t "$LOCAL_IMAGE" "$BUILD_CONTEXT"
+      - name: Test the image
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+          SMOKE_DB_HOST: '127.0.0.1'
+          SMOKE_DB_PORT: '3306'
+          SMOKE_DB_NAME: ${{ inputs.mysql_database }}
+          SMOKE_DB_USER: ${{ inputs.mysql_user }}
+          SMOKE_DB_PASSWORD: ${{ inputs.mysql_password }}
+        run: '"$TEST_COMMAND" "$LOCAL_IMAGE"'
+      # The scripts of this repository, at the commit of the workflow that is running. After the
+      # build, so they are not part of the build context.
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .platform
+          persist-credentials: false
+      # Credentials reach the runner only after the image has passed.
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Log Docker in to the registry
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+        run: gcloud auth configure-docker "${IMAGE_REPOSITORY%%/*}" --quiet
+      - name: Publish the tested image under its commit
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+        run: .platform/release/publish.sh "$LOCAL_IMAGE" "$GITHUB_SHA"
