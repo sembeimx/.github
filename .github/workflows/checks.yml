@@ -1,0 +1,31 @@
+name: Checks
+
+# The checks of this repository: the release scripts and the reusable workflows.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-dev.txt
+      - run: pytest tests -q
+      - run: shellcheck release/*.sh
+      - uses: astral-sh/ruff-action@v3
+        with:
+          version: '0.17.8'
+      - uses: astral-sh/ruff-action@v3
+        with:
+          version: '0.17.8'
+          args: format --check
