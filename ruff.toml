@@ -1,0 +1,28 @@
+line-length = 120
+target-version = "py310"
+
+[lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes (unused imports, undefined names)
+    "I",    # isort (import sorting)
+    "UP",   # pyupgrade (modernize syntax to target-version)
+    "B",    # flake8-bugbear (likely bugs)
+    "S",    # flake8-bandit (security)
+    "C90",  # mccabe cyclomatic complexity
+]
+ignore = [
+    "E501",  # line too long, handled by the formatter
+]
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.per-file-ignores]
+# Tests use pytest's `assert`, fixed credentials and temporary paths.
+"tests/**/*.py" = ["E402", "S101", "S105", "S106", "S107", "S108", "S311"]
+
+[format]
+quote-style = "single"
+indent-style = "space"

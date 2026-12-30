@@ -1,0 +1,173 @@
+name: Promote image
+
+# Reusable workflow, and the one step that changes a site: it puts an image that is already in
+# the registry on the host and checks the pages (release/promote.sh). A release calls it with a
+# version tag and a rollback with an older tag or commit. It builds nothing.
+#
+# The identity binding and the protection rules belong to the GitHub environment of the caller.
+# Its concurrency group is the one of deploy.yml, so the two cannot run at once for one site.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Version tag or commit whose image goes to the site
+        required: true
+        type: string
+      project_name:
+        description: Project slug, used for the concurrency group
+        required: true
+        type: string
+      image_repository:
+        description: Registry path of the image, without a tag
+        required: true
+        type: string
+      service_account:
+        description: Service account to impersonate
+        required: true
+        type: string
+      workload_identity_provider:
+        description: Full resource path of the workload identity provider
+        required: true
+        type: string
+      vm_name:
+        description: Host that runs the site
+        required: true
+        type: string
+      vm_path:
+        description: Folder of the compose file on the host
+        required: true
+        type: string
+      site_url:
+        description: Public address of the site
+        required: true
+        type: string
+      environment:
+        description: GitHub environment of the job
+        type: string
+        default: production
+      pointer_tag:
+        description: Tag the host pulls. Empty for the name of the environment
+        type: string
+        default: ''
+      gcp_project:
+        description: Project of the host and of the registry
+        type: string
+        default: sembei-websites
+      vm_zone:
+        description: Zone of the host
+        type: string
+        default: us-central1-a
+      run_migrations:
+        description: Run the migrations before the restart
+        type: boolean
+        default: true
+      update_checkout:
+        description: Update the checkout on the host, which holds the compose file, before the pull
+        type: boolean
+        default: true
+      migrate_command:
+        description: Migration command, run in the service
+        type: string
+        default: python nori.py migrate:upgrade
+      reason:
+        description: Why, for the summary of a rollback
+        type: string
+        default: ''
+      health_path:
+        description: Path that answers 200 when the app is up. Empty for /health
+        type: string
+        default: ''
+      pages:
+        description: Paths that must answer 200, separated by spaces
+        type: string
+        default: ''
+      listings:
+        description: Paths that must answer 200 and link to a sampled page, separated by spaces
+        type: string
+        default: ''
+      sample_prefix:
+        description: Sample the pages the sitemap lists under this path. Empty for no sitemap check
+        type: string
+        default: ''
+      samples:
+        description: How many pages of the sitemap to request
+        type: number
+        default: 3
+      compose_file:
+        description: Compose file inside vm_path. Empty for docker-compose.<pointer tag>.yml
+        type: string
+        default: ''
+      service:
+        description: Compose service of the app. Empty for app
+        type: string
+        default: ''
+      run_as:
+        description: User of the host that owns Docker and the checkout. Empty for sembei
+        type: string
+        default: ''
+      timeout_minutes:
+        description: Time limit of the job
+        type: number
+        default: 20
+
+jobs:
+  promote:
+    name: ${{ inputs.ref }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    environment: ${{ inputs.environment }}
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-${{ inputs.project_name }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      # The caller's repository with its whole history, so a rollback can name any tag or commit.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      # The scripts of this repository, at the commit of the workflow that is running.
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .platform
+          persist-credentials: false
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Log Docker in to the registry
+        env:
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+        run: gcloud auth configure-docker "${IMAGE_REPOSITORY%%/*}" --quiet
+      - name: Put the image on the site and check it
+        env:
+          PROMOTE_REF: ${{ inputs.ref }}
+          PROMOTE_REASON: ${{ inputs.reason }}
+          IMAGE_REPOSITORY: ${{ inputs.image_repository }}
+          POINTER_TAG: ${{ inputs.pointer_tag || inputs.environment }}
+          GCP_PROJECT: ${{ inputs.gcp_project }}
+          VM_NAME: ${{ inputs.vm_name }}
+          VM_ZONE: ${{ inputs.vm_zone }}
+          VM_PATH: ${{ inputs.vm_path }}
+          SITE_URL: ${{ inputs.site_url }}
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+          SERVICE: ${{ inputs.service }}
+          RUN_AS: ${{ inputs.run_as }}
+          RUN_MIGRATIONS: ${{ inputs.run_migrations }}
+          UPDATE_CHECKOUT: ${{ inputs.update_checkout }}
+          MIGRATE_CMD: ${{ inputs.migrate_command }}
+          HEALTH_PATH: ${{ inputs.health_path }}
+          SITE_PAGES: ${{ inputs.pages }}
+          SITE_LISTINGS: ${{ inputs.listings }}
+          SITE_SAMPLE_PREFIX: ${{ inputs.sample_prefix }}
+          SITE_SAMPLES: ${{ inputs.samples }}
+        run: .platform/release/promote.sh "$PROMOTE_REF"
